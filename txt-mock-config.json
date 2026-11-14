@@ -1,0 +1,13 @@
+{
+  "txt": {
+    "a_address": "%MX100",
+    "b_address": "%MX101",
+    "data_addresses": ["%DW100", "%DW101", "%DW102"],
+    "data_format": "uint16_decimal_lines",
+    "path": "txt-demo-output.txt",
+    "encoding": "utf-8",
+    "line_ending": "LF",
+    "replace_policy": "atomic_replace"
+  },
+  "mock_data_values": [123, 0, 65535]
+}
