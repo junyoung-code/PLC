@@ -85,35 +85,44 @@ python3 -B integration.py --mock-config txt-mock-config.json
 
 ## Windows 현장 체크리스트
 
-- [ ] **방문 전 준비.** EZCAD2 버전과 보드 모델·시리얼로 장비 공급사나 [JCZ](https://www.ezcad.com/contact-us/)에 호환 SDK(DLL·매뉴얼·예제·드라이버·라이선스)를 요청한다. 프로젝트 폴더, SDK DLL과 비트수가 같은 Python 설치 파일, 작업 파일 사본, 시험 소재를 챙긴다. [JCZ EZCAD2 SDK 사양](https://www.ezcad.com/products/ezcad-sdk/)
-- [ ] **PLC 연결·읽기.** 마킹기 PC의 IP·서브넷을 현장 설정과 대조한다. PLC의 실제 IP·XGT TCP 포트를 확인하고, 첫 명령의 IP·포트와 `plc-config.json`의 `host`·`port`를 맞춘다. `2004`는 포트 후보이며 `TcpTestSucceeded`가 `True`이면 다음 읽기 시험으로 넘어간다.
+준비물은 프로젝트 폴더, Python 3, EZCAD 작업 파일 사본, 시험 소재다. 전달받은 장비 정보는 EZCAD `2.12A`, BJJCZ `FBLI-B-LV7A`이며 현장에서 실제 버전과 보드 라벨을 대조한다.
 
-  ```powershell
-  Test-NetConnection -ComputerName 192.168.0.100 -Port 2004
-  ```
+- [ ] **PLC 연결·데이터 읽기.** 담당자에게 PLC IP·XGT TCP 포트와 읽을 주소 하나를 받는다. 마킹기 PC에서 바로 읽고 PLC 화면과 대조한다. 읽기에 실패하면 아래 TCP 확인 명령을 실행한다.
+- [ ] **A → TXT → B.** A/B/C/D 주소, 데이터 주소·길이·형식, 승인된 쓰기 주소와 신호 초기화 담당·시점을 확인한다. 실제 데이터를 합의한 경로·형식으로 저장하고 저장 성공 뒤에만 B=1을 쓰는지 확인한다.
+- [ ] **F2와 데이터 반영.** 마킹기 PC에서 EZCAD와 시험 작업 파일을 열고 F2 한 번으로 시험 소재에 마킹이 시작되는지 확인한다. TXT 값을 바꿔 다시 시험하고 새 값이 각인에 반영되는지 본다.
+- [ ] **마킹 완료 확인.** 담당자에게 EZCAD 화면이나 보드 출력에서 정상 완료·중지·오류를 구분할 수 있는지 묻고 시험 결과와 대조한다. F2는 시작 요청이다. 정상 완료를 판정할 방법을 검증한 뒤 D=1을 연결한다.
+- [ ] **연동 후 두 건 시험.** 서로 다른 값으로 A → TXT 저장 → B → C → 마킹 1회 → D를 확인한다. C가 계속 1인 경우와 오류·재시작·D 응답 유실 때 재마킹이 없는지 확인한다. D 응답을 잃으면 초기화 전에 PLC의 D 값과 마킹 결과를 대조한다.
 
-  프로젝트 폴더에서 아래를 붙여 넣고, 프롬프트에 PLC 담당자가 확인한 실제 XGT 데이터 워드 주소 하나를 입력한다. 표시값을 PLC 화면과 대조하고, 담당자가 값을 바꾼 뒤 한 번 더 읽는다. 쓰기 시험은 승인된 테스트 주소에서만 하고 재조회한다.
+### PLC 접속·읽기 명령
 
-  ```powershell
-  $plcAddress = Read-Host 'Enter the confirmed XGT data word address'
-  @'
-  import sys
-  from pathlib import Path
-  from plc import PlcConfig, XgtClient
+마킹기 PC의 Ethernet IP·서브넷을 현장 설정과 대조한다. 아래 명령의 IP·포트와 `plc-config.json`의 `host`·`port`를 확인한 현장 값에 맞춘다. `2004`는 포트 후보이며 `TcpTestSucceeded: True`이면 TCP 연결이 된 것이다.
 
-  address = sys.argv[1].strip()
-  config = PlcConfig.from_json(Path("plc-config.json"))
-  with XgtClient(config) as client:
-      print(address, client.read(address))
-  '@ | py -3 -B - $plcAddress
-  ```
+```powershell
+Test-NetConnection -ComputerName 192.168.0.100 -Port 2004
+```
 
-  PowerShell의 TCP 확인은 Python 없이 가능하다. 위 읽기 명령은 Python 3이 필요하다. `py -3 --version`으로 확인하고, `python --version`만 동작하면 마지막 줄의 `py -3`을 `python`으로 바꾼다. PLC 읽기에 추가 패키지는 필요 없다. Python 설치 전에는 PLC 담당자의 XG5000 모니터로 주소와 값을 확인할 수 있다.
+프로젝트 폴더에서 아래를 붙여 넣고, 프롬프트에 PLC 담당자가 확인한 실제 XGT 데이터 워드 주소 하나를 입력한다. 표시값을 PLC 화면과 대조하고, 담당자가 값을 바꾼 뒤 한 번 더 읽는다. 쓰기 시험은 승인된 테스트 주소에서만 하고 재조회한다.
 
-- [ ] **SDK 로딩·단독 마킹.** 제조사 예제로 DLL 로딩 → 초기화 → 보드 인식과 EZCAD2 동시 실행 조건을 확인한다. 작업 파일 사본과 시험 소재로 TXT 값 두 개를 차례로 시험하고, 각인 값과 SDK 정상 완료 판정을 확인한다.
-- [ ] **실제 발광 별도 확인.** 제어보드와 레이저 소스의 모델·커넥터 핀맵을 확보한다. 보드에서 소스로 가는 발광 명령 핀과 소스에서 돌아오는 상태 신호를 구분한다. 소스 제조사에 실제 광출력을 감지한 피드백이 출력 핀이나 통신 상태값으로 제공되는지, 발광 명령은 들어갔지만 빔이 나오지 않을 때 그 값이 어떻게 표시되는지 확인한다. D는 EZCAD SDK 정상 완료 신호로 유지한다.
-- [ ] **연속 작업.** 실제 SDK 연결과 A/B/C/D 주소, 데이터 유지·신호 초기화 규칙을 반영한 뒤 서로 다른 값으로 두 건을 실행한다. A → TXT 저장 → B → C → 마킹 1회 → 정상 완료 후 D 순서와 각인 값을 대조한다. A/C를 유지해도 마킹은 한 번이어야 한다.
-- [ ] **오류·재시작.** 저장 실패 시 B를 쓰지 않고 마킹 중지·오류·결과 불명 시 D를 쓰지 않는지 본다. D 응답 유실 후나 신호가 남은 채 재시작했을 때 재마킹이 없어야 한다. D 응답을 잃으면 초기화 전에 PLC의 D 값과 마킹 결과를 대조한다.
+```powershell
+$plcAddress = Read-Host 'Enter the confirmed XGT data word address'
+@'
+import sys
+from pathlib import Path
+from plc import PlcConfig, XgtClient
+
+address = sys.argv[1].strip()
+config = PlcConfig.from_json(Path("plc-config.json"))
+with XgtClient(config) as client:
+    print(address, client.read(address))
+'@ | py -3 -B - $plcAddress
+```
+
+PowerShell의 TCP 확인은 Python 없이 가능하다. 위 읽기 명령은 Python 3이 필요하다. `py -3 --version`으로 확인하고, `python --version`만 동작하면 마지막 줄의 `py -3`을 `python`으로 바꾼다. PLC 읽기에 추가 패키지는 필요 없다. Python 설치 전에는 PLC 담당자의 XG5000 모니터로 주소와 값을 확인할 수 있다.
+
+### 장비 공급사에 추가로 확인할 항목
+
+- [ ] **SDK 지원.** EZCAD 버전과 보드 모델·시리얼로 호환 SDK(DLL·매뉴얼·예제·드라이버·라이선스)를 문의한다. 지원이 확인되면 예제로 DLL 로딩 → 초기화 → 보드 인식과 EZCAD2 동시 실행 조건을 검증한다. [JCZ EZCAD2 SDK 사양](https://www.ezcad.com/products/ezcad-sdk/)
+- [ ] **실제 발광 별도 확인.** 제어보드와 레이저 소스의 모델·커넥터 핀맵을 확보한다. 보드에서 소스로 가는 발광 명령 핀과 소스에서 돌아오는 상태 신호를 구분한다. 소스 제조사에 실제 광출력 피드백이 출력 핀이나 통신 상태값으로 제공되는지, 발광 명령은 들어갔지만 빔이 나오지 않을 때 그 값이 어떻게 표시되는지 확인한다. D는 현재 EZCAD SDK 정상 완료 신호로 정의하며, 발광 확인은 별도로 기록한다.
 
 ## 아직 필요한 정보
 
