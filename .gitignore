@@ -1,3 +1,15 @@
 __pycache__/
 *.py[cod]
 txt-demo-output.txt
+
+# Local tools, environments and packaged output
+.plc-tools/
+.venv/
+venv/
+build/
+dist/
+*.spec
+/PLC_DataSaver.exe
+
+# Runtime data
+/save.txt
