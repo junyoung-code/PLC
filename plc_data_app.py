@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from plc import PlcConfig, XgtClient
-from plc_data_monitor import ADDRESSES, MonitorSession, validate_interval
+from plc_data_monitor import ADDRESSES, SIDE_FILENAME, SIDE_TEXT, MonitorSession, validate_interval
 from plc_txt import _replace_txt
 
 
@@ -177,6 +177,13 @@ class PlcWindow(QMainWindow):
         self.saved_value = self.make_card(cards, "save.txt 저장값", "—")
         self.job_time = self.make_card(cards, "최근 작업 시간", "—")
         main.addLayout(cards)
+
+        side_cards = QHBoxLayout()
+        self.current_side = self.make_card(side_cards, "D9850 값", "—")
+        self.saved_side = self.make_card(side_cards, "RL.txt 저장값", "—")
+        self.side_job_time = self.make_card(side_cards, "최근 작업 시간", "—")
+        self.side_job_time.setToolTip("RL.txt 파일 저장 시간")
+        main.addLayout(side_cards)
         self.detail = QLabel("파일 저장 —   ·   수신완료 응답 —   ·   완료 0건")
         self.detail.setObjectName("muted")
         main.addWidget(self.detail)
@@ -234,6 +241,12 @@ class PlcWindow(QMainWindow):
             self.saved_value.setText("읽기 오류")
             self.log(f"기존 저장 파일 확인 실패 — {error}")
 
+        try:
+            side = self.target.with_name(SIDE_FILENAME).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            side = ""
+        self.saved_side.setText(side if side in SIDE_TEXT.values() else "—")
+
     def start_polling(self):
         if self.worker is not None or self.config is None:
             return
@@ -279,15 +292,19 @@ class PlcWindow(QMainWindow):
         if 9847 in sample.values:
             raw = sample.values[9847]
             self.current_value.setText(f"{raw // 100}.{raw % 100:02d}")
+        if sample.side_code is not None:
+            self.current_side.setText(str(sample.side_code))
         if sample.values:
             now = datetime.now().strftime("%H:%M:%S")
             self.sample_time.setText(f"최근 읽기 {now} · {sample.poll_ms:.2f} ms")
         if sample.saved_text is not None:
             self.saved_value.setText(sample.saved_text)
+            self.saved_side.setText(sample.saved_side or "—")
             self.saved_value.setToolTip(f"저장 시각 {sample.saved_at}")
         if sample.completed:
             self.completed_count += 1
             self.job_time.setText(f"{sample.job_ms:.2f} ms")
+            self.side_job_time.setText(f"{sample.side_save_ms:.2f} ms")
             self.detail.setText(
                 f"파일 저장 {sample.save_ms:.2f} ms   ·   수신완료 응답 {sample.ack_ms:.2f} ms"
                 f"   ·   완료 {self.completed_count}건"

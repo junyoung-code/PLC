@@ -11,6 +11,8 @@ from plc_txt import _replace_txt
 
 
 ADDRESSES = (9760, 9762, 9847)
+SIDE_FILENAME = 'RL.txt'
+SIDE_TEXT = {1: 'RH', 2: 'LH'}
 
 
 def validate_interval(value):
@@ -34,8 +36,11 @@ class Snapshot:
     poll_ms: float = 0
     status: str = "연결 중"
     saved_text: str | None = None
+    side_code: int | None = None
+    saved_side: str | None = None
     saved_at: str | None = None
     save_ms: float | None = None
+    side_save_ms: float | None = None
     ack_ms: float | None = None
     job_ms: float | None = None
     completed: bool = False
@@ -93,13 +98,23 @@ class MonitorSession:
             # An accepted request cannot be replayed after any uncertain side effect.
             self.phase = 'failed'
             self.await_release = True
+            side_code = self.plc.read('%DW9850')
+            if type(side_code) is not int or side_code not in SIDE_TEXT:
+                raise ValueError(f'D9850은 1(RH) 또는 2(LH)여야 합니다. 읽은 값: {side_code}')
+            sample.side_code = side_code
+
             value = sample.values[9847]
             formatted = f'{value // 100}.{value % 100:02d}'
-            stage = 'TXT 저장 실패'
+            side = SIDE_TEXT[side_code]
             save_started = perf_counter()
+            stage = 'RL.txt 저장 실패'
+            _replace_txt(self.path.with_name(SIDE_FILENAME), side.encode('utf-8'))
+            sample.side_save_ms = (perf_counter()-save_started)*1000
+            stage = 'TXT 저장 실패'
             _replace_txt(self.path, formatted.encode('utf-8'))
             sample.save_ms = (perf_counter()-save_started)*1000
             sample.saved_text = formatted
+            sample.saved_side = side
             sample.saved_at = datetime.now().astimezone().isoformat(timespec='seconds')
             # Finish this accepted save/ack even if Stop arrives during file replacement.
             stage = '파일 저장 완료 · D9762 응답 확인 실패. PLC와 파일을 확인하세요'

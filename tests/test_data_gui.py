@@ -32,10 +32,30 @@ class DataGuiTests(unittest.TestCase):
             QTest.qWait(10)
         self.fail('GUI condition timed out')
 
+    def test_last_saved_side_appears_in_second_row_on_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'save.txt').write_bytes(b'12.34')
+            (folder / 'RL.txt').write_bytes(b'LH')
+            window = PlcWindow(folder)
+            try:
+                window.show()
+                self.app.processEvents()
+                number_card = window.saved_value.parentWidget()
+                side_card = window.saved_side.parentWidget()
+                self.assertGreater(side_card.geometry().top(), number_card.geometry().bottom())
+                self.assertEqual(side_card.geometry().left(), number_card.geometry().left())
+                self.assertEqual(window.saved_side.text(), 'LH')
+            finally:
+                window.close()
+
     def test_no_serial_needed_two_cycles_and_saved_interval(self):
         with tempfile.TemporaryDirectory() as directory, fake_plc() as server:
             folder=Path(directory)
-            server.memory={b'%DW9760':b'\1\0',b'%DW9762':b'\0\0',b'%DW9847':(1234).to_bytes(2,'little')}
+            server.memory={
+                b'%DW9760': b'\1\0', b'%DW9762': b'\0\0',
+                b'%DW9847': (1234).to_bytes(2, 'little'), b'%DW9850': b'\1\0',
+            }
             (folder/'plc-config.json').write_text(json.dumps({'host':server.server_address[0],'port':server.server_address[1],'timeout':.3}))
             window=PlcWindow(folder)
             try:
@@ -46,6 +66,9 @@ class DataGuiTests(unittest.TestCase):
                 window.start_polling()
                 self.wait_for(lambda:window.completed_count==1)
                 self.assertEqual((folder/'save.txt').read_bytes(),b'12.34')
+                self.assertEqual((folder/'RL.txt').read_bytes(), b'RH')
+                self.assertEqual(window.current_side.text(), '1')
+                self.assertEqual(window.saved_side.text(), 'RH')
                 QTest.qWait(200);self.app.processEvents()
                 self.assertEqual(window.completed_count,1)
                 window.stop_polling()
@@ -60,10 +83,15 @@ class DataGuiTests(unittest.TestCase):
                 server.memory[b'%DW9760']=b'\0\0'
                 self.wait_for(lambda:server.memory[b'%DW9762']==b'\0\0')
                 server.memory[b'%DW9847']=(7).to_bytes(2,'little')
+                server.memory[b'%DW9850']=b'\2\0'
                 server.memory[b'%DW9760']=b'\1\0'
                 self.wait_for(lambda:window.completed_count==2)
                 self.assertEqual(window.saved_value.text(),'0.07')
+                self.assertEqual((folder/'RL.txt').read_bytes(), b'LH')
+                self.assertEqual(window.current_side.text(), '2')
+                self.assertEqual(window.saved_side.text(), 'LH')
                 self.assertIn('ms',window.job_time.text())
+                self.assertRegex(window.side_job_time.text(), r'^\d+\.\d{2} ms$')
                 window.stop_polling()
                 self.wait_for(lambda:window.worker is None)
                 writes=[r for _,r in server.requests if r[:2]==b'\x58\x00']
