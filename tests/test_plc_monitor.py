@@ -1,4 +1,4 @@
-﻿import tempfile
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -52,19 +52,19 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.session.poll_once().completed)
         self.assertEqual(self.plc.writes, [("%DW9762", 1)])
 
-    def test_clearing_ack_allows_next_save_without_request_reset(self):
+    def test_request_reset_clears_ack_and_next_request_saves(self):
         self.arm()
         self.session.poll_once()
         self.plc.values[9760] = 0
         self.session.poll_once()
         self.plc.values[9760] = 1
         self.session.poll_once()
-        self.assertEqual(len(self.plc.writes), 1)
+        self.assertEqual(self.plc.writes, [("%DW9762", 1), ("%DW9762", 0), ("%DW9762", 1)])
         self.plc.values[9762] = 0
         self.plc.values[9847] = 7
         self.assertTrue(self.session.poll_once().completed)
         self.assertEqual(self.path.read_bytes(), b"0.07")
-        self.assertEqual(len(self.plc.writes), 2)
+        self.assertEqual(len(self.plc.writes), 4)
 
     def test_startup_request_saves_without_observing_both_zero(self):
         self.plc.values[9760] = 1
@@ -90,7 +90,18 @@ class MonitorTests(unittest.TestCase):
             self.plc.values[9762] = acknowledgement
             self.assertFalse(self.session.poll_once().completed)
             self.assertEqual(self.path.read_bytes(), b"old")
-            self.assertEqual(self.plc.writes, [])
+            self.assertEqual(self.plc.writes, [] if acknowledgement == 0 else [("%DW9762", 0)])
+
+    def test_both_completion_signals_reset_only_when_requests_are_zero(self):
+        self.plc.values.update({9762: 1, 9766: 1})
+        self.session.poll_once()
+        self.session.poll_once()
+        self.assertEqual(self.plc.writes, [("%DW9762", 0), ("%DW9766", 0)])
+
+    def test_held_requests_preserve_completion_signals(self):
+        self.plc.values.update({9760: 1, 9762: 1, 9764: 1, 9766: 1})
+        self.session.poll_once()
+        self.assertEqual(self.plc.writes, [])
 
     def test_save_failure_keeps_old_file_and_no_ack(self):
         self.arm()

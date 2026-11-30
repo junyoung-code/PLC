@@ -1,10 +1,11 @@
-﻿import json
+import json
 import importlib.util
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,6 +21,22 @@ from test_plc import fake_plc
 
 
 class GuiTests(unittest.TestCase):
+    def setUp(self):
+        class InputReader:
+            level = 1
+            reads = 0
+            error = None
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read_io7(self):
+                self.reads += 1
+                if self.error: raise self.error
+                return self.level
+        self.input = InputReader()
+        hardware = patch('gpio_input.NumatoInput', return_value=self.input)
+        hardware.start()
+        self.addCleanup(hardware.stop)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -119,6 +136,79 @@ class GuiTests(unittest.TestCase):
             with_lock.close()
         reacquired = InstanceLock(key)
         reacquired.close()
+
+    def test_io7_completion_reset_and_settings_persist(self):
+        with tempfile.TemporaryDirectory() as directory, fake_plc() as server:
+            folder = Path(directory)
+            server.memory = {f'%DW{n}'.encode(): b'\0\0' for n in (9760, 9762, 9764, 9766, 9847)}
+            (folder/'plc-config.json').write_text(json.dumps({
+                'host': server.server_address[0], 'port': server.server_address[1], 'timeout': .3}))
+            window = PlcWindow(folder)
+            try:
+                window.interval_edit.setText('.3')
+                window.io_interval_edit.setText('.01')
+                window.start_polling()
+                self.wait_for(lambda: self.input.reads > 2)
+                server.memory[b'%DW9764'] = b'\1\0'
+                self.wait_for(lambda: '새 1' in window.marking_status.text())
+                baseline = self.input.reads
+                self.wait_for(lambda: self.input.reads > baseline + 2)
+                self.input.level = 0
+                self.wait_for(lambda: 'IO7 = 0 ' in window.io_value.text())
+                self.input.level = 1
+                self.wait_for(lambda: server.memory[b'%DW9766'] == b'\1\0')
+                self.assertGreater(self.input.reads, 10)
+                server.memory[b'%DW9764'] = b'\0\0'
+                self.wait_for(lambda: server.memory[b'%DW9766'] == b'\0\0')
+                self.input.error = OSError('USB removed')
+                self.wait_for(lambda: window.worker is None)
+                self.assertTrue(window.fault)
+                self.assertIn('USB removed', window.history.toPlainText())
+                saved = json.loads((folder/'gui-settings.json').read_text())
+                self.assertEqual(saved, {'plc_interval': .3, 'io_interval': .01, 'io_port': 'COM3'})
+                second = PlcWindow(folder)
+                self.assertEqual(second.io_interval_edit.text(), '0.01')
+                self.assertEqual(second.interval_edit.text(), '0.3')
+                second.close()
+            finally:
+                window.stop_polling()
+                self.wait_for(lambda: window.worker is None)
+                window.close()
+
+    def test_invalid_io_settings_cannot_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'plc-config.json').write_text('{"host":"127.0.0.1","port":2004,"timeout":1}')
+            window = PlcWindow(folder)
+            try:
+                window.io_interval_edit.setText('nan')
+                window.start_polling()
+                self.assertIsNone(window.worker)
+                self.assertIn('IO7', window.status.text())
+                self.assertEqual(self.input.reads, 0)
+            finally: window.close()
+
+    def test_usb_failure_after_save_does_not_count_completion_twice(self):
+        with tempfile.TemporaryDirectory() as directory, fake_plc() as server:
+            folder = Path(directory)
+            server.memory = {f'%DW{n}'.encode(): b'\0\0' for n in (9760,9762,9764,9766,9847)}
+            server.memory[b'%DW9760'] = b'\1\0'
+            (folder/'plc-config.json').write_text(json.dumps({
+                'host': server.server_address[0], 'port': server.server_address[1], 'timeout': .3}))
+            window = PlcWindow(folder)
+            try:
+                window.interval_edit.setText('3')
+                window.start_polling()
+                self.wait_for(lambda: window.completed_count == 1)
+                self.input.error = OSError('USB removed after save')
+                self.wait_for(lambda: window.worker is None)
+                self.assertTrue(window.fault)
+                self.assertEqual(window.completed_count, 1)
+                self.assertEqual(window.history.toPlainText().count('저장 0.00 ·'), 1)
+            finally:
+                window.stop_polling()
+                self.wait_for(lambda: window.worker is None)
+                window.close()
 
 
 if __name__ == "__main__":

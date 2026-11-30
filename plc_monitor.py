@@ -1,4 +1,4 @@
-﻿"""First-stage PLC-to-TXT session, independent of the graphical interface."""
+"""First-stage PLC-to-TXT session, independent of the graphical interface."""
 
 import math
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from time import perf_counter
 
 from plc import PlcError
 from plc_txt import _replace_txt
+from gpio_input import GpioError
 
 
 ADDRESSES = (9760, 9762, 9764, 9766, 9847)
@@ -39,16 +40,63 @@ class Snapshot:
     ack_ms: float | None = None
     job_ms: float | None = None
     completed: bool = False
+    events: list = field(default_factory=list)
+    marking_status: str = "각인요청 대기"
+    marking_request_at: float | None = None
 
 
 class MonitorSession:
-    """Save whenever A=1/B=0; the PLC owns clearing its signals."""
+    """Save on A=1/B=0; clear acknowledgements when requests are low."""
 
-    def __init__(self, plc, path: Path):
+    def __init__(self, plc, path: Path, gpio=None, clock=perf_counter):
         self.plc = plc
         self.path = path
         self.phase = "ready"
         self.last_snapshot = Snapshot()
+        self.gpio = gpio
+        self.clock = clock
+        self.mark_started = None
+        self.mark_done = False
+
+    def process_marking(self, sample, stop_event):
+        request, ack = sample.values[9764], sample.values[9766]
+        if request == 0:
+            self.mark_started = None
+            self.mark_done = False
+            sample.marking_status = "각인요청 대기 · D9764=0"
+            return
+        if ack == 1 or self.mark_done:
+            self.mark_done = True
+            sample.marking_status = "각인완료 처리됨 · D9764=0 대기"
+            return
+        if self.gpio is None:
+            sample.marking_status = "IO7 미연결"
+            return
+        sample.marking_status = "각인완료 대기 · IO7의 새 1 → 0 변화 대기"
+        if self.mark_started is None:
+            self.mark_started = sample.marking_request_at
+        io = self.gpio()
+        if io.fall_at is None or io.fall_high_at is None or io.fall_high_at < self.mark_started:
+            return
+        # Recheck the request after observing the edge, before acknowledging it.
+        current_request = self.plc.read("%DW9764")
+        current_ack = self.plc.read("%DW9766")
+        if current_request not in (0, 1) or current_ack not in (0, 1):
+            raise ValueError("D9764·D9766은 0 또는 1이어야 합니다.")
+        if current_request == 0:
+            self.mark_started = None
+            sample.marking_status = "각인요청 해제 · 완료 입력 무시"
+            return
+        if current_ack == 1:
+            self.mark_done = True
+            return
+        self.gpio()  # Do not acknowledge a latched edge after a USB failure.
+        if stop_event is not None and stop_event.is_set():
+            return
+        self.mark_done = True
+        self.plc.write("%DW9766", 1)
+        sample.events.append("IO7 1 → 0 감지 · D9766=1 각인완료 응답 확인")
+        sample.marking_status = "각인완료 처리됨 · D9764=0 대기"
 
     def poll_once(self, stop_event=None):
         if self.phase == "failed":
@@ -58,6 +106,8 @@ class MonitorSession:
         started = perf_counter()
         stage = "PLC 데이터 읽기 실패"
         try:
+            if self.gpio is not None:
+                self.gpio()
             for address in ADDRESSES:
                 if stop_event is not None and stop_event.is_set():
                     sample.status = "정지"
@@ -67,18 +117,32 @@ class MonitorSession:
                 if type(value) is not int or not 0 <= value <= 65535:
                     raise ValueError(f"D{address}의 워드 값이 올바르지 않습니다.")
                 sample.values[address] = value
+                if address == 9764:
+                    sample.marking_request_at = self.clock()
                 sample.read_ms[address] = (perf_counter() - read_started) * 1000
             sample.poll_ms = (perf_counter() - started) * 1000
             request = sample.values[9760]
             acknowledgement = sample.values[9762]
-            if request not in (0, 1) or acknowledgement not in (0, 1):
-                raise ValueError("D9760과 D9762는 0 또는 1이어야 합니다.")
-
-            if acknowledgement == 1:
-                sample.status = "수신완료 상태 · D9762=0 대기"
+            if any(sample.values[n] not in (0, 1) for n in (9760, 9762, 9764, 9766)):
+                raise ValueError("D9760·D9762·D9764·D9766은 0 또는 1이어야 합니다.")
+            if stop_event is not None and stop_event.is_set():
+                sample.status = "정지"
                 return sample
+            if self.gpio is not None:
+                self.gpio()
+            for req, ack in ((9760, 9762), (9764, 9766)):
+                if sample.values[req] == 0 and sample.values[ack] == 1:
+                    stage = f"D{ack}=0 초기화 응답 확인 실패"
+                    self.plc.write(f"%DW{ack}", 0)
+                    sample.events.append(f"D{req}=0 확인 → D{ack}=0 초기화 완료")
+            stage = "각인완료 처리 실패 · PLC 상태를 확인하세요"
+            self.process_marking(sample, stop_event)
             if request == 0:
                 sample.status = "요청 대기"
+                return sample
+
+            if acknowledgement == 1:
+                sample.status = "수신완료 상태 · D9760=0 대기"
                 return sample
             if stop_event is not None and stop_event.is_set():
                 sample.status = "정지"
@@ -101,10 +165,10 @@ class MonitorSession:
             sample.ack_ms = (perf_counter() - ack_started) * 1000
             sample.job_ms = (perf_counter() - started) * 1000
             sample.completed = True
-            sample.status = "저장 및 수신완료 응답 성공 · D9762=0 대기"
+            sample.status = "저장 및 수신완료 응답 성공 · D9760=0 대기"
             self.phase = "ready"
             return sample
-        except (PlcError, OSError, ValueError) as error:
+        except (PlcError, OSError, ValueError, GpioError) as error:
             self.phase = "failed"
             sample.poll_ms = (perf_counter() - started) * 1000
             sample.status = f"{stage} — {error}"

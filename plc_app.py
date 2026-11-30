@@ -1,7 +1,9 @@
-﻿"""Windows GUI for the first-stage PLC to save.txt workflow."""
+"""Windows GUI for the first-stage PLC to save.txt workflow."""
 
 import ctypes
 import hashlib
+import json
+import re
 import sys
 import threading
 from datetime import datetime
@@ -18,6 +20,8 @@ from PySide6.QtWidgets import (
 
 from plc import PlcConfig, XgtClient
 from plc_monitor import ADDRESSES, MonitorSession, validate_interval
+from plc_txt import _replace_txt
+from gpio_input import GpioSampler, validate_io_interval
 
 
 LABELS = ("데이터 전송요구", "데이터 수신완료", "각인요청", "각인완료", "저장할 데이터")
@@ -27,28 +31,39 @@ class PollWorker(QThread):
     sample = Signal(object)
     connected = Signal(float)
     failed = Signal(str)
+    io_sample = Signal(object)
 
-    def __init__(self, config, target, interval, parent=None):
+    def __init__(self, config, target, interval, parent=None, io_interval=.05, io_port='COM3'):
         super().__init__(parent)
         self.config = config
         self.target = target
         self.interval = interval
+        self.io_interval = io_interval
+        self.io_port = io_port
         self.stop_event = threading.Event()
 
     def run(self):
         session = None
+        last_emitted = None
         try:
-            started = perf_counter()
-            with XgtClient(self.config) as client:
-                self.connected.emit((perf_counter() - started) * 1000)
-                session = MonitorSession(client, self.target)
-                while not self.stop_event.is_set():
-                    tick = perf_counter()
-                    self.sample.emit(session.poll_once(self.stop_event))
-                    remaining = max(0, self.interval - (perf_counter() - tick))
-                    self.stop_event.wait(remaining)
+            with GpioSampler(self.io_port, self.io_interval, self.stop_event, self.io_sample.emit) as gpio:
+                if self.stop_event.is_set():
+                    return
+                started = perf_counter()
+                with XgtClient(self.config) as client:
+                    self.connected.emit((perf_counter() - started) * 1000)
+                    session = MonitorSession(client, self.target, gpio=gpio.get_sample)
+                    while not self.stop_event.is_set():
+                        tick = perf_counter()
+                        result = session.poll_once(self.stop_event)
+                        last_emitted = result
+                        self.sample.emit(result)
+                        remaining = max(0, self.interval - (perf_counter() - tick))
+                        self.stop_event.wait(remaining)
+                    if gpio.state.error is not None:
+                        gpio.get_sample()
         except Exception as error:
-            if session is not None:
+            if session is not None and session.last_snapshot is not last_emitted:
                 self.sample.emit(session.last_snapshot)
             self.failed.emit(str(error))
 
@@ -64,16 +79,27 @@ class PlcWindow(QMainWindow):
         self.completed_count = 0
         self.config = None
         self.last_status = ""
+        self.last_marking_status = ""
+        self.settings_path = self.directory / 'gui-settings.json'
         self.setWindowTitle("PLC 데이터 저장")
         self.resize(1000, 850)
         self.setMinimumSize(840, 650)
         self.build_ui()
         try:
             self.config = PlcConfig.from_json(self.directory / "plc-config.json")
+            if self.settings_path.exists():
+                settings = json.loads(self.settings_path.read_text(encoding='utf-8'))
+                plc_interval = validate_interval(settings['plc_interval'])
+                io_interval = validate_io_interval(settings['io_interval'])
+                port = self.validate_port(settings['io_port'])
+                self.interval_edit.setText(f'{plc_interval:g}')
+                self.io_interval_edit.setText(f'{io_interval:g}')
+                self.io_port_edit.setText(port)
             self.endpoint.setText(f"PLC   {self.config.host}   ·   TCP {self.config.port}")
             self.status.setText("정지 · 시작 버튼을 눌러 연결하세요")
         except Exception as error:
-            self.status.setText("PLC 설정 파일을 확인하세요")
+            self.config = None
+            self.status.setText("PLC 또는 주기 설정 파일을 확인하세요")
             self.start_button.setEnabled(False)
             self.log(f"설정 오류 — {error}")
         self.refresh_saved_file()
@@ -105,7 +131,7 @@ class PlcWindow(QMainWindow):
         main.addLayout(heading)
 
         controls = QHBoxLayout()
-        controls.addWidget(QLabel("확인 주기"))
+        controls.addWidget(QLabel("PLC 확인 주기"))
         self.interval_edit = QLineEdit("0.2")
         self.interval_edit.setObjectName("interval")
         self.interval_edit.setMaximumWidth(100)
@@ -122,6 +148,28 @@ class PlcWindow(QMainWindow):
         controls.addWidget(self.start_button)
         controls.addWidget(self.stop_button)
         main.addLayout(controls)
+        io_controls = QHBoxLayout()
+        io_controls.addWidget(QLabel('IO7 확인 주기'))
+        self.io_interval_edit = QLineEdit('0.05')
+        self.io_interval_edit.setMaximumWidth(100)
+        self.io_interval_edit.setAccessibleName('IO7 확인 주기 초')
+        io_controls.addWidget(self.io_interval_edit)
+        io_controls.addWidget(QLabel('초'))
+        io_controls.addSpacing(24)
+        io_controls.addWidget(QLabel('IO 카드 포트'))
+        self.io_port_edit = QLineEdit('COM3')
+        self.io_port_edit.setMaximumWidth(100)
+        self.io_port_edit.setAccessibleName('IO 카드 COM 포트')
+        io_controls.addWidget(self.io_port_edit)
+        io_controls.addStretch()
+        io_controls.addWidget(QLabel('설정은 시작 시 저장됩니다'))
+        main.addLayout(io_controls)
+        self.io_value = QLabel('IO7 — · 연결 대기')
+        self.io_value.setObjectName('badge')
+        main.addWidget(self.io_value)
+        self.marking_status = QLabel('각인요청 대기 · EZCAD 실행은 별도')
+        self.marking_status.setWordWrap(True)
+        main.addWidget(self.marking_status)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setObjectName("status")
@@ -182,7 +230,7 @@ class PlcWindow(QMainWindow):
         self.history.setMinimumHeight(85)
         self.history.setMaximumHeight(150)
         main.addWidget(self.history, 1)
-        self.hint = QLabel("D9760=1 · D9762=0이면 저장 후 D9762=1을 보냅니다. D9762=1인 동안 추가 저장하지 않습니다.")
+        self.hint = QLabel("D9760=0 → D9762=0 / D9764=0 → D9766=0. 각인요청 중 IO7의 새 1 → 0 변화에만 D9766=1을 보냅니다.\nIO7=0: 접점 닫힘 / 1: 접점 열림. 짧은 펄스는 놓칠 수 있으므로 실제 입력 유지 시간을 확인하세요.")
         self.hint.setWordWrap(True)
         self.hint.setObjectName("muted")
         main.addWidget(self.hint)
@@ -223,24 +271,47 @@ class PlcWindow(QMainWindow):
             return
         try:
             interval = validate_interval(self.interval_edit.text())
-        except ValueError as error:
+            io_interval = validate_io_interval(self.io_interval_edit.text())
+            io_port = self.validate_port(self.io_port_edit.text())
+            settings = {'plc_interval': interval, 'io_interval': io_interval, 'io_port': io_port}
+            _replace_txt(self.settings_path, json.dumps(settings, indent=2).encode('utf-8'))
+        except (ValueError, OSError) as error:
             self.status.setText(str(error))
             self.interval_edit.setFocus()
             return
         self.fault = False
         self.last_status = ""
+        self.last_marking_status = ""
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.interval_edit.setEnabled(False)
-        self.status.setText("PLC 연결 중")
+        self.io_interval_edit.setEnabled(False)
+        self.io_port_edit.setEnabled(False)
+        self.io_value.setText('IO7 — · 연결 중')
+        self.status.setText("IO 카드 및 PLC 연결 중")
         self.connection.setText("연결 중")
-        self.log(f"시작 · 확인 주기 {interval:g}초")
-        self.worker = PollWorker(self.config, self.target, interval, self)
+        self.log(f"시작 · PLC {interval:g}초 / IO7 {io_interval:g}초 / {io_port}")
+        self.worker = PollWorker(self.config, self.target, interval, self,
+                                 io_interval=io_interval, io_port=io_port)
         self.worker.connected.connect(self.on_connected)
         self.worker.sample.connect(self.on_sample)
+        self.worker.io_sample.connect(self.on_io_sample)
         self.worker.failed.connect(self.on_failure)
         self.worker.finished.connect(self.on_finished)
         self.worker.start()
+
+    @staticmethod
+    def validate_port(value):
+        if not isinstance(value, str) or not re.fullmatch(r'COM[1-9][0-9]*', value.strip().upper()):
+            raise ValueError('IO 카드 포트를 COM3처럼 입력하세요.')
+        return value.strip().upper()
+
+    def on_io_sample(self, sample):
+        if self.fault:
+            return
+        contact = '접점 닫힘' if sample.level == 0 else '접점 열림'
+        gap = f'{sample.gap_ms:.1f} ms' if sample.gap_ms is not None else '—'
+        self.io_value.setText(f'IO7 = {sample.level} · {contact} · 읽기 {sample.read_ms:.1f} ms · 실제 간격 {gap}')
 
     def stop_polling(self):
         if self.worker is not None:
@@ -253,6 +324,12 @@ class PlcWindow(QMainWindow):
         self.log(f"PLC 연결 성공 · {milliseconds:.2f} ms")
 
     def on_sample(self, sample):
+        for event in sample.events:
+            self.log(event)
+        self.marking_status.setText(sample.marking_status)
+        if sample.marking_status != self.last_marking_status:
+            self.last_marking_status = sample.marking_status
+            self.log(sample.marking_status)
         for row, address in enumerate(ADDRESSES):
             if address in sample.values:
                 self.table.item(row, 2).setText(str(sample.values[address]))
@@ -283,6 +360,7 @@ class PlcWindow(QMainWindow):
     def on_failure(self, message):
         self.fault = True
         self.connection.setText("오류 · 연결 종료")
+        self.io_value.setText('IO7 — · 감시 중단 · 이전 값을 현재 값으로 사용하지 않습니다')
         self.status.setText(f"중단 — {message}")
         self.log(f"오류로 중단 — {message}")
 
@@ -292,9 +370,12 @@ class PlcWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self.interval_edit.setEnabled(True)
+        self.io_interval_edit.setEnabled(True)
+        self.io_port_edit.setEnabled(True)
         self.start_button.setEnabled(self.config is not None)
         self.stop_button.setEnabled(False)
         if not self.fault:
+            self.io_value.setText('IO7 — · 감시 정지')
             self.connection.setText("연결 종료")
             self.status.setText("정지 · 시작 버튼으로 다시 연결할 수 있습니다")
             self.log("정지 완료")

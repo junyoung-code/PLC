@@ -13,3 +13,16 @@ dist/
 
 # Runtime data
 /save.txt
+
+/gui-settings.json
+
+!/plc_gui.spec
+!/plc_data.spec
+/PLC_TXT_Only.exe
+/RL.txt
+/txt-only-settings.json
+
+# Local protected archives and temporary packaging files
+*.7z
+/outputs/
+/work/
