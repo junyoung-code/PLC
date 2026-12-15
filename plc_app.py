@@ -1,4 +1,4 @@
-"""Windows GUI for the first-stage PLC to save.txt workflow."""
+﻿"""Windows GUI for the first-stage PLC to save.txt workflow."""
 
 import ctypes
 import hashlib

@@ -1,4 +1,4 @@
-"""First-stage PLC-to-TXT session, independent of the graphical interface."""
+﻿"""First-stage PLC-to-TXT session, independent of the graphical interface."""
 
 import math
 from dataclasses import dataclass, field

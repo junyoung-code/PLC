@@ -18,11 +18,12 @@ from PySide6.QtWidgets import (
 )
 
 from plc import PlcConfig, XgtClient
+from plc_machine import require_registered_pc
 from plc_data_monitor import ADDRESSES, SIDE_FILENAME, SIDE_TEXT, MonitorSession, validate_interval
 from plc_txt import _replace_txt
 
 
-LABELS = ("데이터 전송요구", "데이터 수신완료", "저장할 데이터")
+LABELS = ("데이터 전송요구", "데이터 수신완료", "저장할 데이터", "좌우 구분 (RH/LH)")
 
 
 class PollWorker(QThread):
@@ -151,7 +152,7 @@ class PlcWindow(QMainWindow):
         self.sample_time.setObjectName("muted")
         section.addWidget(self.sample_time)
         main.addLayout(section)
-        self.table = QTableWidget(3, 4)
+        self.table = QTableWidget(len(ADDRESSES), 4)
         self.table.setHorizontalHeaderLabels(["주소", "항목", "최근 읽은 값", "읽기 시간"])
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -161,8 +162,8 @@ class PlcWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.setMinimumHeight(152)
-        self.table.setMaximumHeight(160)
+        self.table.setMinimumHeight(188)
+        self.table.setMaximumHeight(196)
         for row, (address, meaning) in enumerate(zip(ADDRESSES, LABELS)):
             for column, text in enumerate((f"D{address}", meaning, "—", "—")):
                 item = QTableWidgetItem(text)
@@ -292,19 +293,21 @@ class PlcWindow(QMainWindow):
         if 9847 in sample.values:
             raw = sample.values[9847]
             self.current_value.setText(f"{raw // 100}.{raw % 100:02d}")
-        if sample.side_code is not None:
-            self.current_side.setText(str(sample.side_code))
+        if 9850 in sample.values:
+            self.current_side.setText(str(sample.values[9850]))
+        if sample.saved_side is not None:
+            self.saved_side.setText(sample.saved_side)
+        if sample.side_save_ms is not None:
+            self.side_job_time.setText(f"{sample.side_save_ms:.2f} ms")
         if sample.values:
             now = datetime.now().strftime("%H:%M:%S")
             self.sample_time.setText(f"최근 읽기 {now} · {sample.poll_ms:.2f} ms")
         if sample.saved_text is not None:
             self.saved_value.setText(sample.saved_text)
-            self.saved_side.setText(sample.saved_side or "—")
             self.saved_value.setToolTip(f"저장 시각 {sample.saved_at}")
         if sample.completed:
             self.completed_count += 1
             self.job_time.setText(f"{sample.job_ms:.2f} ms")
-            self.side_job_time.setText(f"{sample.side_save_ms:.2f} ms")
             self.detail.setText(
                 f"파일 저장 {sample.save_ms:.2f} ms   ·   수신완료 응답 {sample.ack_ms:.2f} ms"
                 f"   ·   완료 {self.completed_count}건"
@@ -404,6 +407,11 @@ class InstanceLock:
 
 def main():
     app = QApplication(sys.argv)
+    try:
+        require_registered_pc()
+    except RuntimeError as error:
+        QMessageBox.warning(None, "PLC TXT 저장 전용", str(error))
+        return 1
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(STYLE)

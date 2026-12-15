@@ -59,7 +59,24 @@ class DataMonitorTests(unittest.TestCase):
             self.assertEqual(self.plc.values[9762],0)
         self.assertEqual(self.plc.writes,[('%DW9762',1),('%DW9762',0)]*2)
         self.assertEqual(set(self.plc.reads), {'%DW9760', '%DW9762', '%DW9847', '%DW9850'})
-        self.assertEqual(self.plc.reads.count('%DW9850'), 2)
+        self.assertEqual(self.plc.reads.count('%DW9850'), 6)
+
+    def test_idle_poll_repairs_side_file_and_avoids_repeated_writes(self):
+        self.side_path.write_bytes(b'LH')
+        for value, expected in ((1, b'RH'), (2, b'LH')):
+            self.plc.values[9850] = value
+            sample = self.session.poll_once()
+            self.assertEqual(sample.values[9850], value)
+            self.assertEqual(self.side_path.read_bytes(), expected)
+            self.assertIsNotNone(sample.side_save_ms)
+            with patch('plc_data_monitor._replace_txt') as replace:
+                self.session.poll_once()
+                replace.assert_not_called()
+        self.side_path.unlink()
+        self.session.poll_once()
+        self.assertEqual(self.side_path.read_bytes(), b'LH')
+        self.assertEqual(self.path.read_bytes(), b'old')
+        self.assertEqual(self.plc.writes, [])
 
     def test_held_request_never_repeats_even_if_ack_is_cleared(self):
         self.plc.values[9760]=1
@@ -68,7 +85,7 @@ class DataMonitorTests(unittest.TestCase):
         self.assertFalse(self.session.poll_once().completed)
         self.assertEqual(self.path.read_bytes(),b'12.34')
         self.assertTrue(self.side_path.is_file())
-        self.assertEqual(self.side_path.read_bytes(), b'RH')
+        self.assertEqual(self.side_path.read_bytes(), b'LH')
         self.assertEqual(self.plc.writes,[('%DW9762',1)])
 
     def test_startup_high_ack_waits_for_release_even_if_externally_cleared(self):
@@ -117,7 +134,6 @@ class DataMonitorTests(unittest.TestCase):
 
         with self.assertRaises(MonitorError):
             self.session.poll_once()
-
         self.assertEqual(self.path.read_bytes(), b'old')
         self.assertEqual(self.side_path.read_bytes(), b'LH')
         self.assertEqual(self.plc.writes, [])

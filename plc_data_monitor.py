@@ -10,7 +10,7 @@ from plc import PlcError
 from plc_txt import _replace_txt
 
 
-ADDRESSES = (9760, 9762, 9847)
+ADDRESSES = (9760, 9762, 9847, 9850)
 SIDE_FILENAME = 'RL.txt'
 SIDE_TEXT = {1: 'RH', 2: 'LH'}
 
@@ -36,7 +36,6 @@ class Snapshot:
     poll_ms: float = 0
     status: str = "연결 중"
     saved_text: str | None = None
-    side_code: int | None = None
     saved_side: str | None = None
     saved_at: str | None = None
     save_ms: float | None = None
@@ -51,6 +50,7 @@ class MonitorSession:
     def __init__(self, plc, path: Path, await_release=False):
         self.plc = plc
         self.path = path
+        self.side_path = path.with_name(SIDE_FILENAME)
         self.phase = 'ready'
         self.await_release = await_release
         self.last_snapshot = Snapshot()
@@ -81,6 +81,21 @@ class MonitorSession:
                 sample.status = '정지'
                 return sample
 
+            side = SIDE_TEXT.get(sample.values[9850])
+            if side is not None:
+                stage = 'RL.txt 동기화 실패'
+                expected = side.encode('ascii')
+                try:
+                    with self.side_path.open('rb') as stream:
+                        matches = stream.read(len(expected) + 1) == expected
+                except FileNotFoundError:
+                    matches = False
+                if not matches:
+                    side_started = perf_counter()
+                    _replace_txt(self.side_path, expected)
+                    sample.side_save_ms = (perf_counter() - side_started) * 1000
+                sample.saved_side = side
+
             if request == 0:
                 if ack == 1:
                     stage = 'D9762=0 초기화 응답 확인 실패'
@@ -98,23 +113,15 @@ class MonitorSession:
             # An accepted request cannot be replayed after any uncertain side effect.
             self.phase = 'failed'
             self.await_release = True
-            side_code = self.plc.read('%DW9850')
-            if type(side_code) is not int or side_code not in SIDE_TEXT:
-                raise ValueError(f'D9850은 1(RH) 또는 2(LH)여야 합니다. 읽은 값: {side_code}')
-            sample.side_code = side_code
-
+            if side is None:
+                raise ValueError(f"D9850은 1(RH) 또는 2(LH)여야 합니다. 읽은 값: {sample.values[9850]}")
             value = sample.values[9847]
             formatted = f'{value // 100}.{value % 100:02d}'
-            side = SIDE_TEXT[side_code]
             save_started = perf_counter()
-            stage = 'RL.txt 저장 실패'
-            _replace_txt(self.path.with_name(SIDE_FILENAME), side.encode('utf-8'))
-            sample.side_save_ms = (perf_counter()-save_started)*1000
             stage = 'TXT 저장 실패'
             _replace_txt(self.path, formatted.encode('utf-8'))
             sample.save_ms = (perf_counter()-save_started)*1000
             sample.saved_text = formatted
-            sample.saved_side = side
             sample.saved_at = datetime.now().astimezone().isoformat(timespec='seconds')
             # Finish this accepted save/ack even if Stop arrives during file replacement.
             stage = '파일 저장 완료 · D9762 응답 확인 실패. PLC와 파일을 확인하세요'

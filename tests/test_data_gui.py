@@ -53,21 +53,31 @@ class DataGuiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, fake_plc() as server:
             folder=Path(directory)
             server.memory={
-                b'%DW9760': b'\1\0', b'%DW9762': b'\0\0',
+                b'%DW9760': b'\0\0', b'%DW9762': b'\0\0',
                 b'%DW9847': (1234).to_bytes(2, 'little'), b'%DW9850': b'\1\0',
             }
             (folder/'plc-config.json').write_text(json.dumps({'host':server.server_address[0],'port':server.server_address[1],'timeout':.3}))
+            (folder/'RL.txt').write_bytes(b'LH')
             window=PlcWindow(folder)
             try:
-                self.assertEqual(window.table.rowCount(),3)
+                self.assertEqual(window.table.rowCount(),4)
+                self.assertEqual(window.table.item(3, 0).text(), 'D9850')
                 self.assertFalse(hasattr(window,'io_interval_edit'))
                 self.assertEqual(server.requests,[])
                 window.interval_edit.setText('.1')
                 window.start_polling()
+                self.wait_for(lambda: window.saved_side.text() == 'RH')
+                self.assertEqual(window.current_side.text(), '1')
+                self.assertEqual((folder/'RL.txt').read_bytes(), b'RH')
+                self.assertFalse((folder/'save.txt').exists())
+                self.assertEqual(window.completed_count, 0)
+                server.memory[b'%DW9760'] = b'\1\0'
                 self.wait_for(lambda:window.completed_count==1)
                 self.assertEqual((folder/'save.txt').read_bytes(),b'12.34')
                 self.assertEqual((folder/'RL.txt').read_bytes(), b'RH')
                 self.assertEqual(window.current_side.text(), '1')
+                self.assertEqual(window.table.item(3, 2).text(), '1')
+                self.assertRegex(window.table.item(3, 3).text(), r'^\d+\.\d{2} ms$')
                 self.assertEqual(window.saved_side.text(), 'RH')
                 QTest.qWait(200);self.app.processEvents()
                 self.assertEqual(window.completed_count,1)
