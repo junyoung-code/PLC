@@ -9,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 if importlib.util.find_spec('PySide6') is None:
     raise unittest.SkipTest('GUI tests require PySide6-Essentials')
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QComboBox
 from PySide6.QtGui import QFont,QFontDatabase
 from PySide6.QtTest import QTest
 from plc_data_app import PlcWindow,STYLE,InstanceLock
@@ -54,26 +54,33 @@ class DataGuiTests(unittest.TestCase):
             folder=Path(directory)
             server.memory={
                 b'%DW9760': b'\0\0', b'%DW9762': b'\0\0',
-                b'%DW9847': (1234).to_bytes(2, 'little'), b'%DW9850': b'\1\0',
+                b'%DW9847': (1818).to_bytes(2, 'little'), b'%DW9850': b'\1\0',
             }
             (folder/'plc-config.json').write_text(json.dumps({'host':server.server_address[0],'port':server.server_address[1],'timeout':.3}))
             (folder/'RL.txt').write_bytes(b'LH')
+            (folder/'txt-only-settings.json').write_text('{"plc_interval":0.2}')
             window=PlcWindow(folder)
             try:
+                decimals = window.findChild(QComboBox)
+                self.assertIsNotNone(decimals)
+                self.assertEqual(decimals.currentText(), '1자리')
                 self.assertEqual(window.table.rowCount(),4)
                 self.assertEqual(window.table.item(3, 0).text(), 'D9850')
                 self.assertFalse(hasattr(window,'io_interval_edit'))
                 self.assertEqual(server.requests,[])
                 window.interval_edit.setText('.1')
                 window.start_polling()
+                self.assertFalse(decimals.isEnabled())
                 self.wait_for(lambda: window.saved_side.text() == 'RH')
+                self.assertEqual(window.current_value.text(), '181.8')
                 self.assertEqual(window.current_side.text(), '1')
                 self.assertEqual((folder/'RL.txt').read_bytes(), b'RH')
                 self.assertFalse((folder/'save.txt').exists())
                 self.assertEqual(window.completed_count, 0)
                 server.memory[b'%DW9760'] = b'\1\0'
                 self.wait_for(lambda:window.completed_count==1)
-                self.assertEqual((folder/'save.txt').read_bytes(),b'12.34')
+                self.assertEqual((folder/'save.txt').read_bytes(),b'181.8')
+                self.assertEqual(window.saved_value.text(), '181.8')
                 self.assertEqual((folder/'RL.txt').read_bytes(), b'RH')
                 self.assertEqual(window.current_side.text(), '1')
                 self.assertEqual(window.table.item(3, 2).text(), '1')
@@ -83,11 +90,15 @@ class DataGuiTests(unittest.TestCase):
                 self.assertEqual(window.completed_count,1)
                 window.stop_polling()
                 self.wait_for(lambda:window.worker is None)
+                self.assertTrue(decimals.isEnabled())
+                decimals.setCurrentText('2자리')
                 server.memory[b'%DW9762']=b'\0\0'
                 window.start_polling()
                 self.wait_for(lambda:'D9760=0 대기' in window.status.text())
                 QTest.qWait(150);self.app.processEvents()
                 self.assertEqual(window.completed_count,1)
+                self.assertEqual((folder/'save.txt').read_bytes(), b'181.8')
+                self.assertEqual(window.current_value.text(), '18.18')
                 # Restore acknowledgement before exercising the normal request release.
                 server.memory[b'%DW9762']=b'\1\0'
                 server.memory[b'%DW9760']=b'\0\0'
@@ -97,6 +108,7 @@ class DataGuiTests(unittest.TestCase):
                 server.memory[b'%DW9760']=b'\1\0'
                 self.wait_for(lambda:window.completed_count==2)
                 self.assertEqual(window.saved_value.text(),'0.07')
+                self.assertEqual((folder/'save.txt').read_bytes(), b'0.07')
                 self.assertEqual((folder/'RL.txt').read_bytes(), b'LH')
                 self.assertEqual(window.current_side.text(), '2')
                 self.assertEqual(window.saved_side.text(), 'LH')
@@ -109,9 +121,10 @@ class DataGuiTests(unittest.TestCase):
                 self.assertTrue(all(b'%DW9762' in r for r in writes))
                 self.assertTrue(all(b'%DW9764' not in r and b'%DW9766' not in r for _,r in server.requests))
                 settings=json.loads((folder/'txt-only-settings.json').read_text())
-                self.assertEqual(settings,{'plc_interval':.1})
+                self.assertEqual(settings,{'plc_interval':.1, 'decimal_places':2})
                 restored=PlcWindow(folder)
                 self.assertEqual(restored.interval_edit.text(),'0.1')
+                self.assertEqual(restored.findChild(QComboBox).currentText(), '2자리')
                 restored.close()
             finally:
                 window.stop_polling()
@@ -131,9 +144,8 @@ class DataGuiTests(unittest.TestCase):
             self.assertFalse(window.start_button.isEnabled())
             window.close()
 
-    def test_mutex_conflicts_with_existing_io7_program(self):
-        from plc_app import InstanceLock as ExistingLock
-        lock=ExistingLock('test-both-variants:12121')
+    def test_mutex_blocks_second_receiver(self):
+        lock=InstanceLock('test-both-variants:12121')
         try:
             with self.assertRaises(RuntimeError): InstanceLock('test-both-variants:12121')
         finally: lock.close()

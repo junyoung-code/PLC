@@ -13,6 +13,14 @@ from plc_txt import _replace_txt
 ADDRESSES = (9760, 9762, 9847, 9850)
 SIDE_FILENAME = 'RL.txt'
 SIDE_TEXT = {1: 'RH', 2: 'LH'}
+DECIMAL_PLACES = range(5)
+
+
+def format_d9847(value, places):
+    if places == 0:
+        return str(value)
+    whole, fraction = divmod(value, 10 ** places)
+    return f'{whole}.{fraction:0{places}d}'
 
 
 def validate_interval(value):
@@ -35,6 +43,7 @@ class Snapshot:
     read_ms: dict = field(default_factory=dict)
     poll_ms: float = 0
     status: str = "연결 중"
+    current_text: str | None = None
     saved_text: str | None = None
     saved_side: str | None = None
     saved_at: str | None = None
@@ -47,7 +56,8 @@ class Snapshot:
 
 
 class MonitorSession:
-    def __init__(self, plc, path: Path, await_release=False):
+    def __init__(self, plc, path: Path, await_release=False, *, decimal_places=1):
+        self.decimal_places = decimal_places
         self.plc = plc
         self.path = path
         self.side_path = path.with_name(SIDE_FILENAME)
@@ -73,6 +83,8 @@ class MonitorSession:
                     raise ValueError(f'D{address}의 워드 값이 올바르지 않습니다.')
                 sample.values[address] = value
                 sample.read_ms[address] = (perf_counter()-read_started)*1000
+                if address == 9847:
+                    sample.current_text = format_d9847(value, self.decimal_places)
             sample.poll_ms = (perf_counter()-started)*1000
             request, ack = sample.values[9760], sample.values[9762]
             if request not in (0, 1) or ack not in (0, 1):
@@ -115,13 +127,11 @@ class MonitorSession:
             self.await_release = True
             if side is None:
                 raise ValueError(f"D9850은 1(RH) 또는 2(LH)여야 합니다. 읽은 값: {sample.values[9850]}")
-            value = sample.values[9847]
-            formatted = f'{value // 100}.{value % 100:02d}'
             save_started = perf_counter()
             stage = 'TXT 저장 실패'
-            _replace_txt(self.path, formatted.encode('utf-8'))
+            _replace_txt(self.path, sample.current_text.encode('utf-8'))
             sample.save_ms = (perf_counter()-save_started)*1000
-            sample.saved_text = formatted
+            sample.saved_text = sample.current_text
             sample.saved_at = datetime.now().astimezone().isoformat(timespec='seconds')
             # Finish this accepted save/ack even if Stop arrives during file replacement.
             stage = '파일 저장 완료 · D9762 응답 확인 실패. PLC와 파일을 확인하세요'

@@ -37,7 +37,7 @@ class DataMonitorTests(unittest.TestCase):
         self.side_path = self.path.with_name('RL.txt')
         self.path.write_bytes(b'old')
         self.plc = DataPlc()
-        self.session = MonitorSession(self.plc, self.path)
+        self.session = MonitorSession(self.plc, self.path, decimal_places=2)
 
     def test_two_full_handshakes_save_both_files_before_acknowledging(self):
         for raw, side, text, side_text in [(1234, 1, b'12.34', b'RH'), (7, 2, b'0.07', b'LH')]:
@@ -178,6 +178,15 @@ class DataMonitorTests(unittest.TestCase):
         self.plc.values[9760]=2
         with self.assertRaises(MonitorError): self.session.poll_once()
         self.assertEqual(self.plc.writes,[])
+
+    def test_selected_decimal_places_are_saved_exactly(self):
+        for places, expected in enumerate([b'1818', b'181.8', b'18.18', b'1.818', b'0.1818']):
+            with self.subTest(places=places):
+                self.plc.values.update({9760: 1, 9762: 0, 9847: 1818})
+                session = MonitorSession(self.plc, self.path, decimal_places=places)
+                session.poll_once()
+                self.assertEqual(self.path.read_bytes(), expected)
+                self.assertEqual(self.plc.values[9762], 1)
 
     def test_format_boundaries(self):
         for value, expected in [(0,b'0.00'),(65535,b'655.35')]:

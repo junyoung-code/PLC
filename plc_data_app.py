@@ -12,14 +12,14 @@ from time import perf_counter
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView, QAbstractItemView, QScrollArea, QLayout,
 )
 
 from plc import PlcConfig, XgtClient
 from plc_machine import require_registered_pc
-from plc_data_monitor import ADDRESSES, SIDE_FILENAME, SIDE_TEXT, MonitorSession, validate_interval
+from plc_data_monitor import ADDRESSES, DECIMAL_PLACES, SIDE_FILENAME, SIDE_TEXT, MonitorSession, validate_interval
 from plc_txt import _replace_txt
 
 
@@ -31,11 +31,12 @@ class PollWorker(QThread):
     connected = Signal(float)
     failed = Signal(str)
 
-    def __init__(self, config, target, interval, parent=None, await_release=False):
+    def __init__(self, config, target, interval, decimal_places, parent=None, await_release=False):
         super().__init__(parent)
         self.config = config
         self.target = target
         self.interval = interval
+        self.decimal_places = decimal_places
         self.await_release = await_release
         self.stop_event = threading.Event()
 
@@ -46,7 +47,8 @@ class PollWorker(QThread):
             started = perf_counter()
             with XgtClient(self.config) as client:
                 self.connected.emit((perf_counter() - started) * 1000)
-                session = MonitorSession(client, self.target, await_release=self.await_release)
+                session = MonitorSession(client, self.target, await_release=self.await_release,
+                                         decimal_places=self.decimal_places)
                 while not self.stop_event.is_set():
                     tick = perf_counter()
                     result = session.poll_once(self.stop_event)
@@ -86,11 +88,15 @@ class PlcWindow(QMainWindow):
                 settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
                 interval = validate_interval(settings["plc_interval"])
                 self.interval_edit.setText(f"{interval:g}")
+                places = settings.get("decimal_places", 1)
+                if type(places) is not int or places not in DECIMAL_PLACES:
+                    raise ValueError("D9847 소수점은 0~4자리 중 선택하세요.")
+                self.decimals.setCurrentIndex(places)
             self.endpoint.setText(f"PLC   {self.config.host}   ·   TCP {self.config.port}")
             self.status.setText("정지 · 시작 버튼을 눌러 연결하세요")
         except Exception as error:
             self.config = None
-            self.status.setText("PLC 또는 주기 설정 파일을 확인하세요")
+            self.status.setText("PLC 또는 TXT 설정 파일을 확인하세요")
             self.start_button.setEnabled(False)
             self.log(f"설정 오류 — {error}")
         self.refresh_saved_file()
@@ -129,6 +135,14 @@ class PlcWindow(QMainWindow):
         self.interval_edit.setAccessibleName("확인 주기 초")
         controls.addWidget(self.interval_edit)
         controls.addWidget(QLabel("초"))
+        controls.addSpacing(20)
+        controls.addWidget(QLabel("D9847 소수점"))
+        self.decimals = QComboBox()
+        self.decimals.setAccessibleName("D9847 소수점")
+        self.decimals.addItems([f"{n}자리" for n in DECIMAL_PLACES])
+        self.decimals.setCurrentIndex(1)
+        self.decimals.setFixedWidth(108)
+        controls.addWidget(self.decimals)
         controls.addStretch()
         self.start_button = QPushButton("시작")
         self.start_button.setObjectName("primary")
@@ -206,7 +220,7 @@ class PlcWindow(QMainWindow):
         self.history.setMinimumHeight(85)
         self.history.setMaximumHeight(150)
         main.addWidget(self.history, 1)
-        self.hint = QLabel("D9760=1 · D9762=0 → TXT 저장 → D9762=1. D9760=0 → D9762=0 → 다음 요청 대기.\n같은 요청은 한 번만 저장합니다. 확인 주기는 시작 시 저장됩니다.")
+        self.hint = QLabel("D9760=1 · D9762=0 → TXT 저장 → D9762=1. D9760=0 → D9762=0 → 다음 요청 대기.\n같은 요청은 한 번만 저장합니다. 확인 주기와 소수점 설정은 시작 시 저장됩니다.")
         self.hint.setWordWrap(True)
         self.hint.setObjectName("muted")
         main.addWidget(self.hint)
@@ -253,7 +267,9 @@ class PlcWindow(QMainWindow):
             return
         try:
             interval = validate_interval(self.interval_edit.text())
-            _replace_txt(self.settings_path, json.dumps({"plc_interval": interval}, indent=2).encode("utf-8"))
+            places = self.decimals.currentIndex()
+            settings = {"plc_interval": interval, "decimal_places": places}
+            _replace_txt(self.settings_path, json.dumps(settings, indent=2).encode("utf-8"))
         except (ValueError, OSError) as error:
             self.status.setText(str(error))
             self.interval_edit.setFocus()
@@ -263,10 +279,11 @@ class PlcWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.interval_edit.setEnabled(False)
+        self.decimals.setEnabled(False)
         self.status.setText("PLC 연결 중")
         self.connection.setText("연결 중")
-        self.log(f"시작 · 확인 주기 {interval:g}초")
-        self.worker = PollWorker(self.config, self.target, interval, self, await_release=self.await_release)
+        self.log(f"시작 · 확인 주기 {interval:g}초 · D9847 소수점 {places}자리")
+        self.worker = PollWorker(self.config, self.target, interval, places, self, await_release=self.await_release)
         self.worker.connected.connect(self.on_connected)
         self.worker.sample.connect(self.on_sample)
         self.worker.failed.connect(self.on_failure)
@@ -290,9 +307,8 @@ class PlcWindow(QMainWindow):
             if address in sample.values:
                 self.table.item(row, 2).setText(str(sample.values[address]))
                 self.table.item(row, 3).setText(f"{sample.read_ms[address]:.2f} ms")
-        if 9847 in sample.values:
-            raw = sample.values[9847]
-            self.current_value.setText(f"{raw // 100}.{raw % 100:02d}")
+        if sample.current_text is not None:
+            self.current_value.setText(sample.current_text)
         if 9850 in sample.values:
             self.current_side.setText(str(sample.values[9850]))
         if sample.saved_side is not None:
@@ -332,6 +348,7 @@ class PlcWindow(QMainWindow):
             self.await_release = worker.await_release
             worker.deleteLater()
         self.interval_edit.setEnabled(True)
+        self.decimals.setEnabled(True)
         self.start_button.setEnabled(self.config is not None)
         self.stop_button.setEnabled(False)
         if not self.fault:
@@ -364,6 +381,7 @@ QLabel#muted { color: #607285; font-size: 12px; }
 QLabel#badge { color: #1e5877; background: #e4edf4; border-radius: 8px; padding: 9px 16px; }
 QLabel#status { background: #e8eef5; border-radius: 6px; padding: 8px 12px; }
 QLineEdit { background: white; border: 1px solid #b6c5d3; padding: 9px; border-radius: 5px; }
+QComboBox { background: white; color: #1c5684; border: 1px solid #1c5684; padding: 9px 12px; border-radius: 5px; }
 QPushButton { background: white; border: 1px solid #b6c5d3; border-radius: 5px; padding: 9px 22px; }
 QPushButton:hover { background: #e8eef5; }
 QPushButton#primary { background: #1c5684; color: white; border-color: #1c5684; }
