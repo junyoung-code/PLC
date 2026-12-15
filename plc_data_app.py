@@ -3,8 +3,11 @@
 import ctypes
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import threading
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -12,40 +15,91 @@ from time import perf_counter
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView, QAbstractItemView, QScrollArea, QLayout,
 )
 
-from plc import PlcConfig, XgtClient
+from plc import PlcConfig, PlcConnectionError, XgtClient
 from plc_machine import require_registered_pc
 from plc_data_monitor import ADDRESSES, DECIMAL_PLACES, SIDE_FILENAME, SIDE_TEXT, MonitorSession, validate_interval
 from plc_txt import _replace_txt
 
 
 LABELS = ("데이터 전송요구", "데이터 수신완료", "저장할 데이터", "좌우 구분 (RH/LH)")
+RETRY_SECONDS = 5
+
+
+def startup_shortcut():
+    # CSIDL_STARTUP resolves the current user's Startup folder, including redirection.
+    path = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 7, None, 0, path) != 0 or not path.value:
+        raise OSError("Windows 시작프로그램 폴더를 찾을 수 없습니다.")
+    return Path(path.value) / "PLC_TXT_Only_AutoStart.lnk"
+
+
+def create_shortcut(link):
+    target = Path(sys.executable)
+    directory = target.parent
+    args = ["--autostart"]
+    if not getattr(sys, "frozen", False):
+        target = target.with_name("pythonw.exe")
+        source = Path(__file__).resolve()
+        directory = source.parent
+        args.insert(0, str(source))
+    # Keep paths out of the PowerShell command, including quotes and non-ASCII names.
+    script = """
+    $ErrorActionPreference = 'Stop'
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PLC_LINK)
+    $shortcut.TargetPath = $env:PLC_TARGET
+    $shortcut.Arguments = $env:PLC_ARGS
+    $shortcut.WorkingDirectory = $env:PLC_DIR
+    $shortcut.Save()
+    """
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=dict(os.environ, PLC_LINK=str(link), PLC_TARGET=str(target),
+                            PLC_ARGS=subprocess.list2cmdline(args), PLC_DIR=str(directory)),
+                   creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=10)
+    if not link.is_file():
+        raise OSError("시작프로그램 바로가기를 만들 수 없습니다.")
 
 
 class PollWorker(QThread):
     sample = Signal(object)
     connected = Signal(float)
+    retrying = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, config, target, interval, decimal_places, parent=None, await_release=False):
+    def __init__(self, config, target, interval, decimal_places, parent=None, await_release=False,
+                 autostart=False):
         super().__init__(parent)
         self.config = config
         self.target = target
         self.interval = interval
         self.decimal_places = decimal_places
         self.await_release = await_release
+        self.autostart = autostart
         self.stop_event = threading.Event()
 
     def run(self):
         session = None
         last_emitted = None
         try:
-            started = perf_counter()
-            with XgtClient(self.config) as client:
+            with ExitStack() as stack:
+                # Only retry opening the first TCP connection, never a PLC transaction.
+                while not self.stop_event.is_set():
+                    started = perf_counter()
+                    try:
+                        client = stack.enter_context(XgtClient(self.config))
+                        break
+                    except PlcConnectionError as error:
+                        if not self.autostart:
+                            raise
+                        self.retrying.emit(str(error))
+                        self.stop_event.wait(RETRY_SECONDS)
+                else:
+                    return
                 self.connected.emit((perf_counter() - started) * 1000)
                 session = MonitorSession(client, self.target, await_release=self.await_release,
                                          decimal_places=self.decimal_places)
@@ -100,6 +154,13 @@ class PlcWindow(QMainWindow):
             self.start_button.setEnabled(False)
             self.log(f"설정 오류 — {error}")
         self.refresh_saved_file()
+        try:
+            self.shortcut = startup_shortcut()
+            self.autostart_box.setChecked(self.shortcut.is_file())
+            self.autostart_box.setEnabled(self.config is not None or self.autostart_box.isChecked())
+        except (OSError, AttributeError) as error:
+            self.autostart_box.setEnabled(False)
+            self.log(f"자동 실행 설정 확인 실패 — {error}")
 
     def build_ui(self):
         shell = QWidget()
@@ -153,6 +214,9 @@ class PlcWindow(QMainWindow):
         controls.addWidget(self.start_button)
         controls.addWidget(self.stop_button)
         main.addLayout(controls)
+        self.autostart_box = QCheckBox("윈도우 시작 시 자동 실행 및 PLC 연결")
+        self.autostart_box.clicked.connect(self.set_autostart)
+        main.addWidget(self.autostart_box, 0, Qt.AlignLeft)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setObjectName("status")
@@ -262,14 +326,37 @@ class PlcWindow(QMainWindow):
             side = ""
         self.saved_side.setText(side if side in SIDE_TEXT.values() else "—")
 
-    def start_polling(self):
+    def save_settings(self):
+        interval = validate_interval(self.interval_edit.text())
+        places = self.decimals.currentIndex()
+        settings = {"plc_interval": interval, "decimal_places": places}
+        _replace_txt(self.settings_path, json.dumps(settings, indent=2).encode("utf-8"))
+        return interval, places
+
+    def set_autostart(self, enabled):
+        try:
+            if enabled:
+                self.save_settings()
+                create_shortcut(self.shortcut)
+            else:
+                self.shortcut.unlink(missing_ok=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.autostart_box.setChecked(self.shortcut.is_file())
+            reason = "Windows 시작프로그램 폴더와 PowerShell 실행 권한을 확인하세요." if isinstance(error, subprocess.SubprocessError) else str(error)
+            self.log(f"자동 실행 설정 실패 — {reason}")
+            return
+        self.log("윈도우 로그인 시 자동 연결 등록 완료" if enabled else "자동 실행 등록 해제 완료")
+        self.autostart_box.setEnabled(self.config is not None)
+
+    def start_if_requested(self, args):
+        if "--autostart" in args and self.autostart_box.isChecked():
+            self.start_polling(autostart=True)
+
+    def start_polling(self, *, autostart=False):
         if self.worker is not None or self.config is None:
             return
         try:
-            interval = validate_interval(self.interval_edit.text())
-            places = self.decimals.currentIndex()
-            settings = {"plc_interval": interval, "decimal_places": places}
-            _replace_txt(self.settings_path, json.dumps(settings, indent=2).encode("utf-8"))
+            interval, places = self.save_settings()
         except (ValueError, OSError) as error:
             self.status.setText(str(error))
             self.interval_edit.setFocus()
@@ -283,7 +370,9 @@ class PlcWindow(QMainWindow):
         self.status.setText("PLC 연결 중")
         self.connection.setText("연결 중")
         self.log(f"시작 · 확인 주기 {interval:g}초 · D9847 소수점 {places}자리")
-        self.worker = PollWorker(self.config, self.target, interval, places, self, await_release=self.await_release)
+        self.worker = PollWorker(self.config, self.target, interval, places, self,
+                                 await_release=self.await_release, autostart=autostart)
+        self.worker.retrying.connect(self.on_retry)
         self.worker.connected.connect(self.on_connected)
         self.worker.sample.connect(self.on_sample)
         self.worker.failed.connect(self.on_failure)
@@ -295,6 +384,12 @@ class PlcWindow(QMainWindow):
             self.worker.stop_event.set()
             self.stop_button.setEnabled(False)
             self.status.setText("현재 처리 완료 후 정지 중")
+
+    def on_retry(self, reason):
+        if self.worker and not self.worker.stop_event.is_set():
+            self.connection.setText("연결 대기")
+            self.status.setText(f"PLC 연결 실패 · {RETRY_SECONDS}초 후 재시도")
+            self.log(f"{self.status.text()} — {reason}")
 
     def on_connected(self, milliseconds):
         self.connection.setText("연결됨")
@@ -443,6 +538,7 @@ def main():
             QMessageBox.warning(None, "PLC TXT 저장 전용", str(error))
             return 1
     window.show()
+    window.start_if_requested(sys.argv[1:])
     try:
         return app.exec()
     finally:

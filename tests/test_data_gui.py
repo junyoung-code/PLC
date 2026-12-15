@@ -1,15 +1,19 @@
 import importlib.util
 import json
 import os
+import socket
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 if importlib.util.find_spec('PySide6') is None:
     raise unittest.SkipTest('GUI tests require PySide6-Essentials')
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox
 from PySide6.QtGui import QFont,QFontDatabase
 from PySide6.QtTest import QTest
 from plc_data_app import PlcWindow,STYLE,InstanceLock
@@ -143,6 +147,116 @@ class DataGuiTests(unittest.TestCase):
             window=PlcWindow(folder)
             self.assertFalse(window.start_button.isEnabled())
             window.close()
+
+    def test_startup_checkbox_registers_and_removes_only_our_shortcut(self):
+        with tempfile.TemporaryDirectory(prefix='PLC 테스트 ') as directory:
+            folder = Path(directory)
+            link = folder / 'Receiver.lnk'
+            other = folder / 'other.lnk'
+            other.write_bytes(b'keep')
+            (folder/'plc-config.json').write_text('{"host":"127.0.0.1","port":2004,"timeout":0.3}')
+            with patch('plc_data_app.startup_shortcut', return_value=link, create=True):
+                window = PlcWindow(folder)
+                self.addCleanup(window.close)
+                box = window.findChild(QCheckBox)
+                self.assertIsNotNone(box)
+                self.assertFalse(box.isChecked())
+                window.decimals.setCurrentIndex(3)
+                window.interval_edit.setText('.5')
+                with patch.object(sys, 'frozen', True, create=True), patch.object(sys, 'executable', str(folder/'PLC_TXT_Only.exe')):
+                    box.click()
+                self.assertTrue(link.is_file(), window.history.toPlainText())
+                self.assertIsNone(window.worker)
+                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                    "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK); "
+                    "if ($s.Arguments -ne '--autostart' -or $s.TargetPath -ne $env:TEST_EXE "
+                    "-or $s.WorkingDirectory -ne $env:TEST_DIR) { exit 1 }"],
+                    env=dict(os.environ, TEST_LINK=str(link), TEST_EXE=str(folder/'PLC_TXT_Only.exe'),
+                             TEST_DIR=str(folder)), check=True, timeout=10)
+                window.close()
+                restored = PlcWindow(folder)
+                self.addCleanup(restored.close)
+                self.assertEqual(restored.decimals.currentIndex(), 3)
+                self.assertEqual(restored.interval_edit.text(), '0.5')
+                self.assertTrue(restored.findChild(QCheckBox).isChecked())
+                restored.start_if_requested([])
+                self.assertIsNone(restored.worker)
+                restored.findChild(QCheckBox).click()
+                self.assertFalse(link.exists())
+                self.assertEqual(other.read_bytes(), b'keep')
+                restored.start_if_requested(['--autostart'])
+                self.assertIsNone(restored.worker)
+
+    def test_startup_registration_failure_restores_checkbox(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'plc-config.json').write_text('{"host":"127.0.0.1","port":2004,"timeout":0.3}')
+            with patch('plc_data_app.startup_shortcut', return_value=folder/'test.lnk'), \
+                 patch('plc_data_app.create_shortcut', side_effect=PermissionError('denied')):
+                window = PlcWindow(folder)
+                self.addCleanup(window.close)
+                box = window.findChild(QCheckBox)
+                box.click()
+                self.assertFalse(box.isChecked())
+                self.assertIn('denied', window.history.toPlainText())
+
+    def test_login_retries_until_connected_but_stops_on_read_error(self):
+        with tempfile.TemporaryDirectory() as directory, fake_plc() as server:
+            folder = Path(directory)
+            link = folder/'test.lnk'
+            link.touch()
+            host, port = server.server_address
+            (folder/'plc-config.json').write_text(json.dumps(dict(host=host, port=port, timeout=.3)))
+            (folder/'txt-only-settings.json').write_text('{"plc_interval":0.1,"decimal_places":3}')
+            server.memory = {b'%DW9760': b'\1\0', b'%DW9762': b'\0\0',
+                             b'%DW9847': (1818).to_bytes(2,'little'), b'%DW9850': b'\2\0'}
+            connect = socket.create_connection
+            attempts = []
+            def delayed_connection(*args):
+                attempts.append(args)
+                if len(attempts) == 1:
+                    raise ConnectionRefusedError()
+                return connect(*args)
+            with patch('plc_data_app.startup_shortcut', return_value=link), \
+                 patch('plc_data_app.RETRY_SECONDS', .05), \
+                 patch('plc.socket.create_connection', side_effect=delayed_connection):
+                window = PlcWindow(folder)
+                try:
+                    window.start_if_requested(['--autostart'])
+                    self.wait_for(lambda: window.completed_count == 1)
+                    self.assertEqual((folder/'save.txt').read_bytes(), b'1.818')
+                    server.fault = 'disconnect'
+                    self.wait_for(lambda: window.worker is None)
+                    self.assertTrue(window.fault)
+                    self.assertEqual(len(attempts), 2)
+                finally:
+                    window.stop_polling()
+                    self.wait_for(lambda: window.worker is None)
+                    window.close()
+
+    def test_stop_interrupts_login_retry_and_manual_start_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            link = folder/'test.lnk'
+            link.touch()
+            (folder/'plc-config.json').write_text('{"host":"127.0.0.1","port":2004,"timeout":0.3}')
+            with patch('plc_data_app.startup_shortcut', return_value=link), \
+                 patch('plc.socket.create_connection', side_effect=ConnectionRefusedError) as connect:
+                window = PlcWindow(folder)
+                try:
+                    window.start_if_requested(['--autostart'])
+                    self.wait_for(lambda: '재시도' in window.status.text())
+                    window.stop_button.click()
+                    self.wait_for(lambda: window.worker is None)
+                    self.assertFalse(window.fault)
+                    window.start_button.click()
+                    self.wait_for(lambda: window.worker is None)
+                    self.assertTrue(window.fault)
+                    self.assertEqual(connect.call_count, 2)
+                finally:
+                    window.stop_polling()
+                    self.wait_for(lambda: window.worker is None)
+                    window.close()
 
     def test_mutex_blocks_second_receiver(self):
         lock=InstanceLock('test-both-variants:12121')
